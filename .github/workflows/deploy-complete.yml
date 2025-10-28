@@ -1,0 +1,349 @@
+name: Complete AWS Deployment
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to deploy'
+        required: true
+        type: choice
+        options:
+          - development
+          - staging
+          - production
+      components:
+        description: 'Components to deploy'
+        required: true
+        type: choice
+        options:
+          - all
+          - infrastructure-only
+          - application-only
+          - lambda-only
+      terraform_action:
+        description: 'Terraform action (if deploying infrastructure)'
+        required: false
+        type: choice
+        default: 'apply'
+        options:
+          - plan
+          - apply
+          - destroy
+      auto_approve:
+        description: 'Auto-approve changes'
+        required: false
+        type: boolean
+        default: false
+
+env:
+  AWS_REGION: us-east-1
+
+jobs:
+  validate:
+    name: Validate Deployment Request
+    runs-on: ubuntu-latest
+    outputs:
+      deploy_infra: ${{ steps.check.outputs.deploy_infra }}
+      deploy_app: ${{ steps.check.outputs.deploy_app }}
+      deploy_lambda: ${{ steps.check.outputs.deploy_lambda }}
+
+    steps:
+      - name: Check deployment components
+        id: check
+        run: |
+          COMPONENTS="${{ github.event.inputs.components }}"
+
+          if [ "$COMPONENTS" == "all" ] || [ "$COMPONENTS" == "infrastructure-only" ]; then
+            echo "deploy_infra=true" >> $GITHUB_OUTPUT
+          else
+            echo "deploy_infra=false" >> $GITHUB_OUTPUT
+          fi
+
+          if [ "$COMPONENTS" == "all" ] || [ "$COMPONENTS" == "application-only" ]; then
+            echo "deploy_app=true" >> $GITHUB_OUTPUT
+          else
+            echo "deploy_app=false" >> $GITHUB_OUTPUT
+          fi
+
+          if [ "$COMPONENTS" == "all" ] || [ "$COMPONENTS" == "lambda-only" ]; then
+            echo "deploy_lambda=true" >> $GITHUB_OUTPUT
+          else
+            echo "deploy_lambda=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Display deployment plan
+        run: |
+          echo "## Deployment Plan"
+          echo "Environment: ${{ github.event.inputs.environment }}"
+          echo "Components: ${{ github.event.inputs.components }}"
+          echo ""
+          echo "Will deploy:"
+          echo "- Infrastructure: ${{ steps.check.outputs.deploy_infra }}"
+          echo "- Application: ${{ steps.check.outputs.deploy_app }}"
+          echo "- Lambda: ${{ steps.check.outputs.deploy_lambda }}"
+
+  deploy-infrastructure:
+    name: Deploy Infrastructure
+    needs: validate
+    if: needs.validate.outputs.deploy_infra == 'true'
+    uses: ./.github/workflows/deploy-infrastructure.yml
+    with:
+      environment: ${{ github.event.inputs.environment }}
+      action: ${{ github.event.inputs.terraform_action }}
+      auto_approve: ${{ github.event.inputs.auto_approve }}
+    secrets: inherit
+
+  deploy-application:
+    name: Deploy Application
+    needs: [validate, deploy-infrastructure]
+    if: |
+      always() &&
+      needs.validate.outputs.deploy_app == 'true' &&
+      (needs.deploy-infrastructure.result == 'success' || needs.deploy-infrastructure.result == 'skipped')
+    uses: ./.github/workflows/deploy-application.yml
+    with:
+      environment: ${{ github.event.inputs.environment }}
+      force_deploy: true
+    secrets: inherit
+
+  deploy-lambda:
+    name: Deploy Lambda Functions
+    needs: [validate, deploy-infrastructure]
+    if: |
+      always() &&
+      needs.validate.outputs.deploy_lambda == 'true' &&
+      (needs.deploy-infrastructure.result == 'success' || needs.deploy-infrastructure.result == 'skipped')
+    uses: ./.github/workflows/deploy-lambda.yml
+    with:
+      environment: ${{ github.event.inputs.environment }}
+      functions: 'all'
+    secrets: inherit
+
+  post-deployment:
+    name: Post-Deployment Tasks
+    runs-on: ubuntu-latest
+    needs: [validate, deploy-infrastructure, deploy-application, deploy-lambda]
+    if: always()
+    environment: ${{ github.event.inputs.environment }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Run smoke tests
+        if: needs.validate.outputs.deploy_app == 'true'
+        run: |
+          echo "Running smoke tests..."
+
+          # Get ALB DNS
+          ALB_DNS=$(aws elbv2 describe-load-balancers \
+            --names ${{ github.event.inputs.environment }}-alb \
+            --query 'LoadBalancers[0].DNSName' \
+            --output text 2>/dev/null || echo "")
+
+          if [ -z "$ALB_DNS" ]; then
+            echo "ALB not found, skipping smoke tests"
+            exit 0
+          fi
+
+          # Test health endpoint
+          echo "Testing health endpoint..."
+          if ! curl -f -s "http://$ALB_DNS/api/v1/health" > /dev/null; then
+            echo "Health check failed"
+            exit 1
+          fi
+
+          echo "Smoke tests passed"
+
+      - name: Generate deployment report
+        run: |
+          cat << EOF > deployment-report.md
+          # Deployment Report
+
+          **Environment:** ${{ github.event.inputs.environment }}
+          **Date:** $(date -u +"%Y-%m-%d %H:%M:%S UTC")
+          **Triggered by:** @${{ github.actor }}
+          **Commit:** ${{ github.sha }}
+
+          ## Components Deployed
+
+          - Infrastructure: ${{ needs.validate.outputs.deploy_infra == 'true' && 'Deployed' || 'Skipped' }}
+          - Application: ${{ needs.validate.outputs.deploy_app == 'true' && 'Deployed' || 'Skipped' }}
+          - Lambda Functions: ${{ needs.validate.outputs.deploy_lambda == 'true' && 'Deployed' || 'Skipped' }}
+
+          ## Deployment Status
+
+          - Infrastructure: ${{ needs.deploy-infrastructure.result || 'skipped' }}
+          - Application: ${{ needs.deploy-application.result || 'skipped' }}
+          - Lambda: ${{ needs.deploy-lambda.result || 'skipped' }}
+
+          ## Next Steps
+
+          - Monitor CloudWatch dashboards
+          - Review application logs
+          - Verify all services are healthy
+          EOF
+
+          cat deployment-report.md
+
+      - name: Upload deployment report
+        uses: actions/upload-artifact@v3
+        with:
+          name: deployment-report-${{ github.event.inputs.environment }}-${{ github.run_number }}
+          path: deployment-report.md
+          retention-days: 90
+
+      - name: Create deployment tag
+        if: |
+          github.event.inputs.environment == 'production' &&
+          needs.deploy-application.result == 'success'
+        run: |
+          git config user.name "GitHub Actions"
+          git config user.email "actions@github.com"
+
+          TAG_NAME="deploy-${{ github.event.inputs.environment }}-$(date +%Y%m%d-%H%M%S)"
+
+          git tag -a $TAG_NAME -m "Deployment to ${{ github.event.inputs.environment }} at $(date)"
+          git push origin $TAG_NAME
+
+      - name: Notify deployment complete
+        uses: slackapi/slack-github-action@v1
+        with:
+          payload: |
+            {
+              "text": "Deployment to ${{ github.event.inputs.environment }} completed",
+              "blocks": [
+                {
+                  "type": "header",
+                  "text": {
+                    "type": "plain_text",
+                    "text": "Deployment Complete"
+                  }
+                },
+                {
+                  "type": "section",
+                  "fields": [
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Environment:*\n${{ github.event.inputs.environment }}"
+                    },
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Status:*\n${{ needs.deploy-application.result == 'success' && needs.deploy-lambda.result == 'success' && 'Success' || 'Partial' }}"
+                    },
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Deployed by:*\n@${{ github.actor }}"
+                    },
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Components:*\n${{ github.event.inputs.components }}"
+                    }
+                  ]
+                },
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "<${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|View Deployment Run>"
+                  }
+                }
+              ]
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        continue-on-error: true
+
+  rollback:
+    name: Rollback on Failure
+    runs-on: ubuntu-latest
+    needs: [validate, deploy-infrastructure, deploy-application, deploy-lambda, post-deployment]
+    if: |
+      failure() &&
+      github.event.inputs.environment == 'production' &&
+      needs.deploy-application.result == 'failure'
+    environment: ${{ github.event.inputs.environment }}
+
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Rollback ECS deployment
+        run: |
+          echo "Rolling back ECS deployment..."
+
+          CLUSTER="${{ github.event.inputs.environment }}-flask-cluster"
+          SERVICE="${{ github.event.inputs.environment }}-flask-service"
+
+          # Get current task definition
+          CURRENT_TASK_DEF=$(aws ecs describe-services \
+            --cluster $CLUSTER \
+            --services $SERVICE \
+            --query 'services[0].taskDefinition' \
+            --output text)
+
+          # Get previous task definition (rollback target)
+          PREVIOUS_TASK_DEF=$(aws ecs describe-task-definition \
+            --task-definition $CURRENT_TASK_DEF \
+            --query 'taskDefinition.family' \
+            --output text)
+
+          # Find previous revision
+          PREV_REVISION=$(aws ecs list-task-definitions \
+            --family-prefix $PREVIOUS_TASK_DEF \
+            --sort DESC \
+            --max-items 2 \
+            --query 'taskDefinitionArns[1]' \
+            --output text)
+
+          if [ -n "$PREV_REVISION" ]; then
+            echo "Rolling back to: $PREV_REVISION"
+
+            aws ecs update-service \
+              --cluster $CLUSTER \
+              --service $SERVICE \
+              --task-definition $PREV_REVISION \
+              --force-new-deployment
+
+            echo "Rollback initiated"
+          else
+            echo "No previous revision found for rollback"
+          fi
+
+      - name: Notify rollback
+        uses: slackapi/slack-github-action@v1
+        with:
+          payload: |
+            {
+              "text": "ALERT: Rollback initiated for ${{ github.event.inputs.environment }}",
+              "blocks": [
+                {
+                  "type": "header",
+                  "text": {
+                    "type": "plain_text",
+                    "text": "WARNING: Deployment Rollback"
+                  }
+                },
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "Deployment to *${{ github.event.inputs.environment }}* failed and rollback was initiated.\n\n*Triggered by:* @${{ github.actor }}\n\n<${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|View Run>"
+                  }
+                }
+              ]
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        continue-on-error: true

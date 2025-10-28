@@ -1,0 +1,254 @@
+name: Deploy Infrastructure
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to deploy'
+        required: true
+        type: choice
+        options:
+          - development
+          - staging
+          - production
+      action:
+        description: 'Terraform action'
+        required: true
+        type: choice
+        options:
+          - plan
+          - apply
+          - destroy
+      auto_approve:
+        description: 'Auto-approve Terraform apply/destroy'
+        required: false
+        type: boolean
+        default: false
+
+  push:
+    branches:
+      - main
+      - develop
+    paths:
+      - 'terraform/**'
+      - '.github/workflows/deploy-infrastructure.yml'
+
+  pull_request:
+    paths:
+      - 'terraform/**'
+
+env:
+  AWS_REGION: us-east-1
+  TF_VERSION: 1.5.0
+  TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+  S3_BUCKET_NAME: ${{ vars.S3_BUCKET_NAME }}
+
+jobs:
+  terraform:
+    name: Terraform ${{ github.event.inputs.action || 'plan' }}
+    runs-on: ubuntu-latest
+    environment: ${{ github.event.inputs.environment || (github.ref == 'refs/heads/main' && 'production' || 'development') }}
+    permissions:
+      id-token: write
+      contents: read
+      pull-requests: write
+
+    defaults:
+      run:
+        working-directory: terraform
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Determine environment and role
+        id: env
+        run: |
+          if [ "${{ github.event.inputs.environment }}" != "" ]; then
+            ENV="${{ github.event.inputs.environment }}"
+          elif [ "${{ github.ref }}" == "refs/heads/main" ]; then
+            ENV="production"
+          elif [ "${{ github.ref }}" == "refs/heads/staging" ]; then
+            ENV="staging"
+          else
+            ENV="development"
+          fi
+
+          echo "environment=$ENV" >> $GITHUB_OUTPUT
+
+          case $ENV in
+            production)
+              echo "role_arn=${{ vars.AWS_ROLE_ARN_PRODUCTION }}" >> $GITHUB_OUTPUT
+              ;;
+            staging)
+              echo "role_arn=${{ vars.AWS_ROLE_ARN_STAGING }}" >> $GITHUB_OUTPUT
+              ;;
+            development)
+              echo "role_arn=${{ vars.AWS_ROLE_ARN_DEVELOPMENT }}" >> $GITHUB_OUTPUT
+              ;;
+          esac
+
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ steps.env.outputs.role_arn }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: GitHubActions-${{ github.run_id }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Terraform Format Check
+        id: fmt
+        run: terraform fmt -check -recursive
+        continue-on-error: true
+
+      - name: Retrieve secrets from AWS Secrets Manager
+        id: secrets
+        run: |
+          # Retrieve database credentials
+          DB_CREDS=$(aws secretsmanager get-secret-value \
+            --secret-id ${{ steps.env.outputs.environment }}/database/credentials \
+            --query SecretString --output text)
+
+          echo "DB_USERNAME=$(echo $DB_CREDS | jq -r .username)" >> $GITHUB_ENV
+          echo "DB_PASSWORD=$(echo $DB_CREDS | jq -r .password)" >> $GITHUB_ENV
+
+          # Retrieve or generate application secrets
+          APP_SECRETS=$(aws secretsmanager get-secret-value \
+            --secret-id ${{ steps.env.outputs.environment }}/app/secrets \
+            --query SecretString --output text 2>/dev/null || echo '{}')
+
+          if [ "$APP_SECRETS" == "{}" ]; then
+            # Generate new secrets if they don't exist
+            SECRET_KEY=$(python3 -c "import secrets; print(secrets.token_urlsafe(32))")
+            JWT_SECRET_KEY=$(python3 -c "import secrets; print(secrets.token_urlsafe(32))")
+          else
+            SECRET_KEY=$(echo $APP_SECRETS | jq -r .secret_key)
+            JWT_SECRET_KEY=$(echo $APP_SECRETS | jq -r .jwt_secret_key)
+          fi
+
+          echo "SECRET_KEY=$SECRET_KEY" >> $GITHUB_ENV
+          echo "JWT_SECRET_KEY=$JWT_SECRET_KEY" >> $GITHUB_ENV
+
+      - name: Terraform Init
+        id: init
+        run: |
+          terraform init \
+            -backend-config="bucket=${{ env.TF_STATE_BUCKET }}" \
+            -backend-config="key=${{ steps.env.outputs.environment }}/terraform.tfstate" \
+            -backend-config="region=${{ env.AWS_REGION }}"
+
+      - name: Terraform Validate
+        id: validate
+        run: terraform validate
+
+      - name: Terraform Plan
+        id: plan
+        run: |
+          terraform plan \
+            -var="environment=${{ steps.env.outputs.environment }}" \
+            -var="db_username=$DB_USERNAME" \
+            -var="db_password=$DB_PASSWORD" \
+            -var="s3_bucket_name=${{ env.S3_BUCKET_NAME }}" \
+            -var="secret_key=$SECRET_KEY" \
+            -var="jwt_secret_key=$JWT_SECRET_KEY" \
+            -var="github_org=${{ github.repository_owner }}" \
+            -var="github_repo=${{ github.event.repository.name }}" \
+            -var="terraform_state_bucket=${{ env.TF_STATE_BUCKET }}" \
+            -out=tfplan \
+            -no-color
+        continue-on-error: true
+
+      - name: Comment PR with Plan
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const output = `#### Terraform Format and Style: \`${{ steps.fmt.outcome }}\`
+            #### Terraform Initialization: \`${{ steps.init.outcome }}\`
+            #### Terraform Validation: \`${{ steps.validate.outcome }}\`
+            #### Terraform Plan: \`${{ steps.plan.outcome }}\`
+
+            <details><summary>Show Plan</summary>
+
+            \`\`\`terraform
+            ${{ steps.plan.outputs.stdout }}
+            \`\`\`
+
+            </details>
+
+            *Pusher: @${{ github.actor }}, Action: \`${{ github.event_name }}\`*`;
+
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: output
+            })
+
+      - name: Terraform Plan Status
+        if: steps.plan.outcome == 'failure'
+        run: exit 1
+
+      - name: Terraform Apply
+        id: apply
+        if: |
+          (github.event.inputs.action == 'apply' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) &&
+          (github.event.inputs.auto_approve == 'true' || github.event_name == 'push')
+        run: terraform apply -auto-approve tfplan
+
+      - name: Terraform Destroy
+        if: github.event.inputs.action == 'destroy' && github.event.inputs.auto_approve == 'true'
+        run: |
+          terraform destroy \
+            -var="environment=${{ steps.env.outputs.environment }}" \
+            -var="db_username=$DB_USERNAME" \
+            -var="db_password=$DB_PASSWORD" \
+            -var="s3_bucket_name=${{ env.S3_BUCKET_NAME }}" \
+            -var="secret_key=$SECRET_KEY" \
+            -var="jwt_secret_key=$JWT_SECRET_KEY" \
+            -var="github_org=${{ github.repository_owner }}" \
+            -var="github_repo=${{ github.event.repository.name }}" \
+            -var="terraform_state_bucket=${{ env.TF_STATE_BUCKET }}" \
+            -auto-approve
+
+      - name: Save Terraform Outputs
+        if: steps.apply.outcome == 'success' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+        run: |
+          terraform output -json > terraform-outputs.json
+
+      - name: Upload Terraform Outputs
+        if: steps.apply.outcome == 'success' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+        uses: actions/upload-artifact@v3
+        with:
+          name: terraform-outputs
+          path: terraform/terraform-outputs.json
+          retention-days: 30
+
+      - name: Notify Slack on Success
+        if: success() && github.event_name != 'pull_request'
+        uses: slackapi/slack-github-action@v1
+        with:
+          payload: |
+            {
+              "text": "Infrastructure deployment succeeded for ${{ steps.env.outputs.environment }}"
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        continue-on-error: true
+
+      - name: Notify Slack on Failure
+        if: failure() && github.event_name != 'pull_request'
+        uses: slackapi/slack-github-action@v1
+        with:
+          payload: |
+            {
+              "text": "Infrastructure deployment failed for ${{ steps.env.outputs.environment }}"
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        continue-on-error: true

@@ -1,0 +1,307 @@
+name: Destroy Infrastructure
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to destroy (DANGEROUS)'
+        required: true
+        type: choice
+        options:
+          - development
+          - staging
+      confirm_destroy:
+        description: 'Type "DESTROY" to confirm'
+        required: true
+        type: string
+      backup_data:
+        description: 'Create backup before destroying'
+        required: false
+        type: boolean
+        default: true
+
+env:
+  AWS_REGION: us-east-1
+  TF_VERSION: 1.5.0
+
+jobs:
+  validate:
+    name: Validate Destroy Request
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check confirmation
+        run: |
+          if [ "${{ github.event.inputs.confirm_destroy }}" != "DESTROY" ]; then
+            echo "Destroy confirmation failed. You must type 'DESTROY' exactly."
+            exit 1
+          fi
+
+      - name: Prevent production destroy
+        run: |
+          if [ "${{ github.event.inputs.environment }}" == "production" ]; then
+            echo "Production environment cannot be destroyed via GitHub Actions."
+            echo "Contact infrastructure team for manual destruction."
+            exit 1
+          fi
+
+      - name: Notify destroy initiation
+        uses: slackapi/slack-github-action@v1
+        with:
+          payload: |
+            {
+              "text": "WARNING: INFRASTRUCTURE DESTROY INITIATED",
+              "blocks": [
+                {
+                  "type": "header",
+                  "text": {
+                    "type": "plain_text",
+                    "text": "WARNING: Infrastructure Destroy Initiated"
+                  }
+                },
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "*Environment:* ${{ github.event.inputs.environment }}\n*Initiated by:* @${{ github.actor }}\n*Backup:* ${{ github.event.inputs.backup_data }}\n\n<${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|View Run>"
+                  }
+                }
+              ]
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        continue-on-error: true
+
+  backup:
+    name: Backup Data
+    runs-on: ubuntu-latest
+    needs: validate
+    if: github.event.inputs.backup_data == 'true'
+    environment: ${{ github.event.inputs.environment }}
+
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Create RDS snapshot
+        run: |
+          DB_INSTANCE="${{ github.event.inputs.environment }}-postgres-db"
+          SNAPSHOT_ID="${{ github.event.inputs.environment }}-final-snapshot-$(date +%Y%m%d-%H%M%S)"
+
+          echo "Creating snapshot: $SNAPSHOT_ID"
+
+          aws rds create-db-snapshot \
+            --db-instance-identifier $DB_INSTANCE \
+            --db-snapshot-identifier $SNAPSHOT_ID \
+            --tags "Key=Environment,Value=${{ github.event.inputs.environment }}" \
+            "Key=CreatedBy,Value=GitHubActions" \
+            "Key=Reason,Value=PreDestroy"
+
+          echo "Waiting for snapshot to complete..."
+          aws rds wait db-snapshot-completed \
+            --db-snapshot-identifier $SNAPSHOT_ID
+
+          echo "Snapshot created successfully: $SNAPSHOT_ID"
+
+      - name: Backup S3 data
+        run: |
+          SOURCE_BUCKET="${{ github.event.inputs.environment }}-${{ secrets.S3_BUCKET_NAME }}"
+          BACKUP_BUCKET="backups-${{ secrets.S3_BUCKET_NAME }}"
+          BACKUP_PREFIX="${{ github.event.inputs.environment }}/$(date +%Y%m%d-%H%M%S)/"
+
+          echo "Backing up S3 data..."
+
+          # Create backup bucket if it doesn't exist
+          aws s3 mb s3://$BACKUP_BUCKET 2>/dev/null || true
+
+          # Sync data to backup
+          aws s3 sync s3://$SOURCE_BUCKET s3://$BACKUP_BUCKET/$BACKUP_PREFIX
+
+          echo "S3 backup completed to: s3://$BACKUP_BUCKET/$BACKUP_PREFIX"
+
+      - name: Export configuration
+        run: |
+          mkdir -p backups
+
+          # Export current infrastructure state
+          echo "Exporting infrastructure state..."
+
+          cat << EOF > backups/infrastructure-${{ github.event.inputs.environment }}.json
+          {
+            "environment": "${{ github.event.inputs.environment }}",
+            "destroyed_at": "$(date -u +"%Y-%m-%dT%H:%M:%SZ")",
+            "destroyed_by": "${{ github.actor }}",
+            "commit": "${{ github.sha }}"
+          }
+          EOF
+
+      - name: Upload backup manifest
+        uses: actions/upload-artifact@v3
+        with:
+          name: backup-manifest-${{ github.event.inputs.environment }}
+          path: backups/
+          retention-days: 365
+
+  destroy-application:
+    name: Destroy Application
+    runs-on: ubuntu-latest
+    needs: [validate, backup]
+    if: always() && needs.validate.result == 'success'
+    environment: ${{ github.event.inputs.environment }}
+
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Stop ECS services
+        run: |
+          CLUSTER="${{ github.event.inputs.environment }}-flask-cluster"
+          SERVICE="${{ github.event.inputs.environment }}-flask-service"
+
+          echo "Stopping ECS service: $SERVICE"
+
+          aws ecs update-service \
+            --cluster $CLUSTER \
+            --service $SERVICE \
+            --desired-count 0 \
+            2>/dev/null || echo "Service not found or already stopped"
+
+      - name: Delete ECR images
+        run: |
+          REPOSITORY="flask-aws-backend"
+
+          echo "Deleting ECR images..."
+
+          # Get all image IDs
+          IMAGE_IDS=$(aws ecr list-images \
+            --repository-name $REPOSITORY \
+            --query 'imageIds[*]' \
+            --output json 2>/dev/null || echo "[]")
+
+          if [ "$IMAGE_IDS" != "[]" ]; then
+            aws ecr batch-delete-image \
+              --repository-name $REPOSITORY \
+              --image-ids "$IMAGE_IDS" \
+              2>/dev/null || echo "No images to delete"
+          fi
+
+  destroy-infrastructure:
+    name: Destroy Infrastructure
+    runs-on: ubuntu-latest
+    needs: [validate, backup, destroy-application]
+    if: always() && needs.validate.result == 'success'
+    environment: ${{ github.event.inputs.environment }}
+
+    defaults:
+      run:
+        working-directory: terraform
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Terraform Init
+        run: |
+          terraform init \
+            -backend-config="bucket=${{ secrets.TF_STATE_BUCKET }}" \
+            -backend-config="key=${{ github.event.inputs.environment }}/terraform.tfstate" \
+            -backend-config="region=${{ env.AWS_REGION }}"
+
+      - name: Terraform Destroy
+        run: |
+          terraform destroy \
+            -var="environment=${{ github.event.inputs.environment }}" \
+            -var="db_username=${{ secrets.DB_USERNAME }}" \
+            -var="db_password=${{ secrets.DB_PASSWORD }}" \
+            -var="s3_bucket_name=${{ secrets.S3_BUCKET_NAME }}" \
+            -auto-approve
+
+      - name: Clean up Terraform state
+        run: |
+          echo "Infrastructure destroyed successfully"
+
+  notify:
+    name: Notify Completion
+    runs-on: ubuntu-latest
+    needs: [validate, backup, destroy-application, destroy-infrastructure]
+    if: always()
+
+    steps:
+      - name: Determine status
+        id: status
+        run: |
+          if [ "${{ needs.destroy-infrastructure.result }}" == "success" ]; then
+            echo "status=success" >> $GITHUB_OUTPUT
+            echo "message=Infrastructure destroyed successfully" >> $GITHUB_OUTPUT
+          else
+            echo "status=failure" >> $GITHUB_OUTPUT
+            echo "message=Infrastructure destruction failed" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Send notification
+        uses: slackapi/slack-github-action@v1
+        with:
+          payload: |
+            {
+              "text": "${{ steps.status.outputs.message }}",
+              "blocks": [
+                {
+                  "type": "header",
+                  "text": {
+                    "type": "plain_text",
+                    "text": "Infrastructure Destruction Complete"
+                  }
+                },
+                {
+                  "type": "section",
+                  "fields": [
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Environment:*\n${{ github.event.inputs.environment }}"
+                    },
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Status:*\n${{ steps.status.outputs.status == 'success' && 'Success' || 'Failed' }}"
+                    },
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Destroyed by:*\n@${{ github.actor }}"
+                    },
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Backup created:*\n${{ github.event.inputs.backup_data }}"
+                    }
+                  ]
+                },
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "<${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|View Run>"
+                  }
+                }
+              ]
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        continue-on-error: true
